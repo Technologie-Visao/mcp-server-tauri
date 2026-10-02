@@ -10,6 +10,7 @@ use crate::script_registry::{ScriptEntry, ScriptType, SharedScriptRegistry};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{self, Value};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime, WebviewWindow};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc};
@@ -17,7 +18,7 @@ use tokio_tungstenite::{
     accept_hdr_async,
     tungstenite::{
         handshake::server::{ErrorResponse, Request, Response},
-        http::{header::ORIGIN, StatusCode},
+        http::{header, HeaderMap, StatusCode},
         Error, Message,
     },
     WebSocketStream,
@@ -33,7 +34,8 @@ const LEGACY_ORIGIN_HEADER: &str = "sec-websocket-origin";
 ///
 /// # Architecture
 ///
-/// - Binds to 0.0.0.0 by default (all interfaces) for remote device support
+/// - Binds to loopback only (127.0.0.1)
+/// - Requires `Authorization: Bearer <token>` and rejects any `Origin` header
 /// - Runs on port 9223 by default (or next available in range 9223-9322)
 /// - Supports multiple concurrent client connections
 /// - Uses broadcast channels for event distribution
@@ -48,7 +50,7 @@ const LEGACY_ORIGIN_HEADER: &str = "sec-websocket-origin";
 /// async fn main() {
 ///     // Requires a Tauri AppHandle
 ///     let (event_tx, _event_rx) = tokio::sync::broadcast::channel(100);
-///     let server = WebSocketServer::new(9223, "0.0.0.0", app_handle, event_tx);
+///     let server = WebSocketServer::new(9223, "127.0.0.1", app_handle, event_tx, token);
 ///
 ///     tokio::spawn(async move {
 ///         if let Err(e) = server.start().await {
@@ -61,6 +63,7 @@ pub struct WebSocketServer<R: Runtime> {
     addr: SocketAddr,
     event_tx: broadcast::Sender<String>,
     app: AppHandle<R>,
+    auth_token: Arc<str>,
 }
 
 impl<R: Runtime> WebSocketServer<R> {
@@ -69,9 +72,10 @@ impl<R: Runtime> WebSocketServer<R> {
     /// # Arguments
     ///
     /// * `port` - The port number to bind the server to (typically 9223)
-    /// * `bind_address` - The address to bind to (e.g., "0.0.0.0" or "127.0.0.1")
+    /// * `bind_address` - The loopback address to bind to (e.g., "127.0.0.1")
     /// * `app` - The Tauri application handle
     /// * `event_tx` - An external broadcast sender for distributing events
+    /// * `auth_token` - Bearer token clients must present in the `Authorization` header
     ///
     /// # Returns
     ///
@@ -83,13 +87,14 @@ impl<R: Runtime> WebSocketServer<R> {
     /// use tauri_plugin_mcp_bridge::websocket::WebSocketServer;
     ///
     /// let (event_tx, _event_rx) = tokio::sync::broadcast::channel(100);
-    /// let server = WebSocketServer::new(9223, "0.0.0.0", app_handle, event_tx);
+    /// let server = WebSocketServer::new(9223, "127.0.0.1", app_handle, event_tx, token);
     /// ```
     pub fn new(
         port: u16,
         bind_address: &str,
         app: AppHandle<R>,
         event_tx: broadcast::Sender<String>,
+        auth_token: Arc<str>,
     ) -> Self {
         let addr: SocketAddr = format!("{bind_address}:{port}").parse().unwrap();
 
@@ -97,6 +102,7 @@ impl<R: Runtime> WebSocketServer<R> {
             addr,
             event_tx,
             app,
+            auth_token,
         }
     }
 
@@ -119,7 +125,7 @@ impl<R: Runtime> WebSocketServer<R> {
     /// #[tokio::main]
     /// async fn main() {
     ///     // Requires a Tauri AppHandle
-    ///     let (server, _rx) = WebSocketServer::new(9223, "0.0.0.0", app_handle);
+    ///     let (server, _rx) = WebSocketServer::new(9223, "127.0.0.1", app_handle, event_tx, token);
     ///
     ///     tokio::spawn(async move {
     ///         if let Err(e) = server.start().await {
@@ -139,9 +145,10 @@ impl<R: Runtime> WebSocketServer<R> {
             let (stream, _) = listener.accept().await?;
             let event_tx = self.event_tx.clone();
             let app = self.app.clone();
+            let auth_token = self.auth_token.clone();
 
             tokio::spawn(async move {
-                if let Err(e) = handle_connection(stream, event_tx, app).await {
+                if let Err(e) = handle_connection(stream, event_tx, app, auth_token).await {
                     mcp_log_error("WS_SERVER", &format!("WebSocket connection error: {e}"));
                 }
             });
@@ -163,7 +170,7 @@ impl<R: Runtime> WebSocketServer<R> {
     /// use tauri_plugin_mcp_bridge::websocket::WebSocketServer;
     ///
     /// // Requires a Tauri AppHandle
-    /// let (server, _rx) = WebSocketServer::new(9223, "0.0.0.0", app_handle);
+    /// let (server, _rx) = WebSocketServer::new(9223, "127.0.0.1", app_handle, event_tx, token);
     /// server.broadcast("Hello, clients!");
     /// ```
     pub fn broadcast(&self, message: &str) {
@@ -657,6 +664,8 @@ fn is_benign_handshake_error(err: &tokio_tungstenite::tungstenite::Error) -> boo
     match err {
         Error::ConnectionClosed | Error::AlreadyClosed => true,
         Error::Protocol(ProtocolError::HandshakeIncomplete) => true,
+        // Handshake rejected by `check_handshake` (bad Origin / token); already answered.
+        Error::Http(_) => true,
         Error::Io(io_err) => matches!(
             io_err.kind(),
             ErrorKind::ConnectionReset | ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe
@@ -665,27 +674,59 @@ fn is_benign_handshake_error(err: &tokio_tungstenite::tungstenite::Error) -> boo
     }
 }
 
-/// Rejects WebSocket handshakes initiated by browser contexts.
+/// Validates WebSocket upgrade headers.
 ///
-/// RFC 6455 browsers send `Origin`; older protocol drafts used
-/// `Sec-WebSocket-Origin`. Header names are matched case-insensitively.
-// The return type is required by tungstenite's handshake callback API.
-#[allow(clippy::result_large_err)]
-fn validate_origin(request: &Request, response: Response) -> Result<Response, ErrorResponse> {
-    let headers = request.headers();
-
-    if !headers.contains_key(ORIGIN) && !headers.contains_key(LEGACY_ORIGIN_HEADER) {
-        return Ok(response);
+/// - Any `Origin` header (including `Origin: null`) or the legacy
+///   `Sec-WebSocket-Origin` header is rejected with 403, before the token is
+///   looked at. Browsers always send one, native clients don't, so this blocks
+///   web pages from driving the app via cross-origin WebSocket connections.
+///   Header names are matched case-insensitively.
+/// - A missing or wrong `Authorization: Bearer <token>` is rejected with 401.
+///
+/// Rejections never echo request headers back to the client.
+fn check_handshake(headers: &HeaderMap, expected_token: &str) -> Result<(), StatusCode> {
+    if headers.contains_key(header::ORIGIN) || headers.contains_key(LEGACY_ORIGIN_HEADER) {
+        return Err(StatusCode::FORBIDDEN);
     }
 
-    let mut forbidden = ErrorResponse::new(None);
+    let mut auth_values = headers.get_all(header::AUTHORIZATION).iter();
+    let presented = match (auth_values.next(), auth_values.next()) {
+        (Some(value), None) => value.as_bytes(),
+        _ => return Err(StatusCode::UNAUTHORIZED),
+    };
 
-    *forbidden.status_mut() = StatusCode::FORBIDDEN;
-    Err(forbidden)
+    match presented.strip_prefix(b"Bearer ") {
+        Some(token) if constant_time_eq(token, expected_token.as_bytes()) => Ok(()),
+        _ => Err(StatusCode::UNAUTHORIZED),
+    }
 }
 
-async fn accept_connection(stream: TcpStream) -> Result<WebSocketStream<TcpStream>, Error> {
-    accept_hdr_async(stream, validate_origin).await
+/// Compares two byte slices in time independent of where they differ.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Completes the WebSocket upgrade only for handshakes that pass `check_handshake`.
+async fn accept_connection(
+    stream: TcpStream,
+    expected_token: &str,
+) -> Result<WebSocketStream<TcpStream>, Error> {
+    // The return type is required by tungstenite's handshake callback API.
+    #[allow(clippy::result_large_err)]
+    let authorize = |request: &Request, response: Response| -> Result<Response, ErrorResponse> {
+        match check_handshake(request.headers(), expected_token) {
+            Ok(()) => Ok(response),
+            Err(status) => {
+                let mut rejection = ErrorResponse::new(None);
+                *rejection.status_mut() = status;
+                Err(rejection)
+            }
+        }
+    };
+    accept_hdr_async(stream, authorize).await
 }
 
 /// Handles a single WebSocket client connection.
@@ -709,8 +750,9 @@ async fn handle_connection<R: Runtime>(
     stream: TcpStream,
     event_tx: broadcast::Sender<String>,
     app: AppHandle<R>,
+    auth_token: Arc<str>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let ws_stream = match accept_connection(stream).await {
+    let ws_stream = match accept_connection(stream, &auth_token).await {
         Ok(ws_stream) => ws_stream,
         // A client that opens the TCP connection but drops before completing the WebSocket
         // upgrade (port probes, health checks, browsers/agents reconnecting) surfaces here as a
@@ -953,18 +995,61 @@ mod tests {
         tungstenite::{client::IntoClientRequest, http::HeaderValue},
     };
 
+    const TOKEN: &str = "abcdefghijklmnopqrstuvwxyz0123456789_-";
+
+    fn authorized_request(addr: SocketAddr) -> Request {
+        let mut request = format!("ws://{addr}").into_client_request().unwrap();
+
+        request.headers_mut().insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {TOKEN}")).unwrap(),
+        );
+        request
+    }
+
+    /// Connects with `request`, expecting the server to reject the handshake, and
+    /// returns the status both sides saw. Fails if the server ever reads a command.
+    async fn rejected_handshake(request: Request, listener: TcpListener) -> StatusCode {
+        let dispatch_called = Arc::new(AtomicBool::new(false));
+        let server_dispatch_called = Arc::clone(&dispatch_called);
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+
+            match accept_connection(stream, TOKEN).await {
+                Ok(mut websocket) => {
+                    if websocket.next().await.is_some() {
+                        server_dispatch_called.store(true, Ordering::SeqCst);
+                    }
+                    None
+                }
+                Err(Error::Http(response)) => Some(response.status()),
+                Err(error) => panic!("unexpected server error: {error}"),
+            }
+        });
+
+        let client_status = match connect_async(request).await {
+            Err(Error::Http(response)) => response.status(),
+            Err(error) => panic!("unexpected client error: {error}"),
+            Ok(_) => panic!("WebSocket connection was accepted"),
+        };
+
+        assert_eq!(server.await.unwrap(), Some(client_status));
+        assert!(!dispatch_called.load(Ordering::SeqCst));
+        client_status
+    }
+
     #[tokio::test]
-    async fn accepts_headerless_websocket_clients() {
+    async fn accepts_authorized_headerless_websocket_clients() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            let mut websocket = accept_connection(stream).await.unwrap();
+            let mut websocket = accept_connection(stream, TOKEN).await.unwrap();
 
             websocket.next().await.unwrap().unwrap()
         });
 
-        let (mut client, response) = connect_async(format!("ws://{addr}")).await.unwrap();
+        let (mut client, response) = connect_async(authorized_request(addr)).await.unwrap();
 
         assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
         client
@@ -980,54 +1065,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_origin_before_command_dispatch() {
+    async fn rejects_origin_before_command_dispatch_even_with_the_token() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let dispatch_called = Arc::new(AtomicBool::new(false));
-        let server_dispatch_called = Arc::clone(&dispatch_called);
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
+        let mut request = authorized_request(listener.local_addr().unwrap());
 
-            match accept_connection(stream).await {
-                Ok(mut websocket) => {
-                    if websocket.next().await.is_some() {
-                        server_dispatch_called.store(true, Ordering::SeqCst);
-                    }
-                    None
-                }
-                Err(Error::Http(response)) => Some(response.status()),
-                Err(error) => panic!("unexpected server error: {error}"),
-            }
-        });
+        request.headers_mut().insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://attacker.example"),
+        );
 
-        let mut request = format!("ws://{addr}").into_client_request().unwrap();
-
-        request
-            .headers_mut()
-            .insert(ORIGIN, HeaderValue::from_static("https://attacker.example"));
-
-        match connect_async(request).await {
-            Err(Error::Http(response)) => {
-                assert_eq!(response.status(), StatusCode::FORBIDDEN);
-            }
-            Err(error) => panic!("unexpected client error: {error}"),
-            Ok(_) => panic!("origin-bearing WebSocket connection was accepted"),
-        }
-
-        assert_eq!(server.await.unwrap(), Some(StatusCode::FORBIDDEN));
-        assert!(!dispatch_called.load(Ordering::SeqCst));
+        assert_eq!(
+            rejected_handshake(request, listener).await,
+            StatusCode::FORBIDDEN
+        );
     }
 
-    #[test]
-    fn rejects_legacy_origin_header() {
-        let request = Request::builder()
-            .header(LEGACY_ORIGIN_HEADER, "https://attacker.example")
-            .body(())
+    #[tokio::test]
+    async fn rejects_legacy_origin_before_command_dispatch_even_with_the_token() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut request = authorized_request(listener.local_addr().unwrap());
+
+        request.headers_mut().insert(
+            LEGACY_ORIGIN_HEADER,
+            HeaderValue::from_static("https://attacker.example"),
+        );
+
+        assert_eq!(
+            rejected_handshake(request, listener).await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_tokenless_clients_before_command_dispatch() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let request = format!("ws://{}", listener.local_addr().unwrap())
+            .into_client_request()
             .unwrap();
 
-        let error = validate_origin(&request, Response::new(())).unwrap_err();
-
-        assert_eq!(error.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            rejected_handshake(request, listener).await,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     const CONCAT_PAYLOAD: &str = "'+(pwned=true)+'";
@@ -1120,5 +1199,70 @@ mod tests {
 
         assert_payload_stays_in_json(&build_inject_script(&inline), CONCAT_PAYLOAD);
         assert_payload_stays_in_json(&build_inject_script(&url), COMMENT_PAYLOAD);
+    }
+}
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
+
+    const TOKEN: &str = "abcdefghijklmnopqrstuvwxyz0123456789_-";
+
+    fn headers(pairs: &[(HeaderName, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(name.clone(), HeaderValue::from_str(value).unwrap());
+        }
+        map
+    }
+
+    fn bearer(token: &str) -> String {
+        format!("Bearer {token}")
+    }
+
+    #[test]
+    fn accepts_correct_token_without_origin() {
+        let h = headers(&[(header::AUTHORIZATION, &bearer(TOKEN))]);
+        assert_eq!(check_handshake(&h, TOKEN), Ok(()));
+    }
+
+    #[test]
+    fn rejects_any_origin_even_with_correct_token() {
+        let legacy_origin = HeaderName::from_static(LEGACY_ORIGIN_HEADER);
+        for origin_header in [header::ORIGIN, legacy_origin] {
+            for origin in ["http://evil.example", "null", ""] {
+                let h = headers(&[
+                    (header::AUTHORIZATION, &bearer(TOKEN)),
+                    (origin_header.clone(), origin),
+                ]);
+                assert_eq!(check_handshake(&h, TOKEN), Err(StatusCode::FORBIDDEN));
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_origin_before_looking_at_the_token() {
+        let h = headers(&[(header::ORIGIN, "http://evil.example")]);
+        assert_eq!(check_handshake(&h, TOKEN), Err(StatusCode::FORBIDDEN));
+    }
+
+    #[test]
+    fn rejects_missing_or_wrong_token() {
+        let wrong = format!("{TOKEN}x");
+        let cases = [
+            headers(&[]),
+            headers(&[(header::AUTHORIZATION, TOKEN)]),
+            headers(&[(header::AUTHORIZATION, &bearer(&wrong))]),
+            headers(&[(header::AUTHORIZATION, &bearer(&TOKEN[1..]))]),
+            headers(&[(header::AUTHORIZATION, &format!("bearer {TOKEN}"))]),
+            headers(&[
+                (header::AUTHORIZATION, &bearer(TOKEN)),
+                (header::AUTHORIZATION, &bearer(TOKEN)),
+            ]),
+        ];
+        for h in &cases {
+            assert_eq!(check_handshake(h, TOKEN), Err(StatusCode::UNAUTHORIZED));
+        }
     }
 }
