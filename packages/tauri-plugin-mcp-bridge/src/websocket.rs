@@ -273,7 +273,10 @@ async fn handle_set_window_state<R: Runtime>(app: &AppHandle<R>, id: &str, args:
 
     let result = match action {
         "focus" => window.set_focus(),
+        // A phone's window can be neither minimized nor maximized.
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         "minimize" => window.minimize(),
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         "maximize" => window.maximize(),
         _ => return error_response(id, format!("Unknown window state action: {action}")),
     };
