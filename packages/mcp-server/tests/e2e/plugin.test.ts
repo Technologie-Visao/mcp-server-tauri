@@ -14,6 +14,10 @@ import { executeInWebview } from '../../src/driver/webview-executor';
 import { TOOL_MAP } from '../../src/tools-registry';
 import { getTestAppPort } from '../test-utils';
 
+function bridgeAuthorization(): Record<string, string> {
+   return { Authorization: `Bearer ${process.env.MCP_BRIDGE_TOKEN ?? ''}` };
+}
+
 function waitForOpen(websocket: WebSocket): Promise<void> {
    return new Promise((resolve, reject) => {
       websocket.once('open', resolve);
@@ -139,8 +143,8 @@ describe('MCP Bridge Plugin E2E Tests', () => {
       }, TIMEOUT);
    });
 
-   it('should accept headerless Node WebSocket clients', async () => {
-      const websocket = new WebSocket(`ws://127.0.0.1:${getTestAppPort()}`);
+   it('should accept Node WebSocket clients without an Origin header', async () => {
+      const websocket = new WebSocket(`ws://127.0.0.1:${getTestAppPort()}`, { headers: bridgeAuthorization() });
 
       await waitForOpen(websocket);
       expect(websocket.readyState).toBe(WebSocket.OPEN);
@@ -154,6 +158,7 @@ describe('MCP Bridge Plugin E2E Tests', () => {
 
       const websocket = new WebSocket(`ws://127.0.0.1:${getTestAppPort()}`, {
          origin: 'https://attacker.example',
+         headers: bridgeAuthorization(),
       });
 
       const command = JSON.stringify({
